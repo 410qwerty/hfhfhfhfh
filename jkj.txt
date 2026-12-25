@@ -1,0 +1,1563 @@
+--- /dev/null
++++ b/通缉_Ninja全功能.lua
+@@ -0,0 +1,1560 @@
++--[[
++╔══════════════════════════════════════════════════════════════════╗
++║        [通缉] Ninja 注入器 · 全功能整合脚本  v1.0                 ║
++║  适配: 忍者/Ninja 系注入器 (getgenv / Drawing / hookmetamethod)   ║
++║  自瞄·静默弹道·透视·飞行·穿墙·加速·传送·战斗·世界·防挂机·跳服    ║
++║  丝滑悬浮窗 | 反检测 | 低占用 | 右键开关可改键 | 自动保存配置      ║
++╚══════════════════════════════════════════════════════════════════╝
++--]]
++if getgenv().WN_LOADED then return end
++getgenv().WN_LOADED = true
++
++-- ============================ 环境 ============================
++local Players         = game:GetService("Players")
++local RunService      = game:GetService("RunService")
++local UIS             = game:GetService("UserInputService")
++local TweenService    = game:GetService("TweenService")
++local Lighting        = game:GetService("Lighting")
++local HttpService     = game:GetService("HttpService")
++local TeleportService = game:GetService("TeleportService")
++local Player          = Players.LocalPlayer
++local Camera          = workspace.CurrentCamera
++local Mouse           = Player:GetMouse()
++
++local okDrawing, _drawing = pcall(function() return Drawing end)
++local DrawingLib = okDrawing and _drawing or nil
++
++local okHui, _hui = pcall(function() return gethui() end)
++local function coreParent()
++    return okHui and _hui or game:GetService("CoreGui")
++end
++
++local okNC, _nc = pcall(function() return newcclosure end)
++local NC = okNC and _nc or function(f) return f end
++
++local okWrite, _write = pcall(function() return writefile end)
++local okRead, _read = pcall(function() return readfile end)
++local okIsFile, _isFile = pcall(function() return isfile end)
++
++-- ============================ 状态 ============================
++local CONNS = {}
++local unloaded = false
++local frames, fps = 0, 0
++local wmLabel = nil
++local fovCircle = nil
++local oldNamecall = nil
++local savedCF = nil
++local noCache = {}
++local espObjs = {}
++local gui = nil
++
++local function conn(c)
++    table.insert(CONNS, c)
++    return c
++end
++
++local function notify(title, text)
++    pcall(function()
++        game:GetService("StarterGui"):SetCore("SendNotification", {
++            Title = title,
++            Text = text,
++            Duration = 4,
++            Icon = "rbxassetid://7733955384"
++        })
++    end)
++end
++
++-- ============================ 配置 ============================
++local Settings = {
++    aim = { enabled = false, silent = false, wall = false, team = true, friends = false, autoshoot = false, trigger = false, part = "Head", fov = 180, smooth = 0.25, pred = 0.15 },
++    esp = { enabled = false, box = true, name = true, health = true, tracer = true, chams = false, xray = false, team = true, color = Color3.fromRGB(0, 255, 255) },
++    move = { fly = false, flyspeed = 50, noclip = false, speed = false, speedval = 24, jump = false, jumpval = 70, infjump = false, bhop = false },
++    combat = { aura = false, aurarange = 15, bring = false, god = false, collect = false, collectrange =12 },
++    world = { fullbright = false, zoom = false, fov = 70, thirdperson = false },
++    misc = { antiafk = false, watermark = true, bind = Enum.KeyCode.RightShift, webhook = "" },
++}
++local S = Settings
++
++local function getFlag(key)
++    local t = S
++    for seg in string.gmatch(key, "[^%.]+") do
++        if t == nil then return nil end
++        t = t[seg]
++    end
++    return t
++end
++
++local function setFlag(key, v)
++    local t = S
++    local parts = {}
++    for seg in string.gmatch(key, "[^%.]+") do
++        table.insert(parts, seg)
++    end
++    for i = 1, #parts - 1 do
++        t = t[parts[i]]
++    end
++    t[parts[#parts]] = v
++end
++
++local function optValue(opt, fb)
++    if opt.flag then
++        local v = getFlag(opt.flag)
++        if v ~= nil then return v end
++    end
++    if opt.default ~= nil then return opt.default end
++    return fb
++end
++
++local function enumFromString(s)
++    local ok, res = pcall(function()
++        local path = tostring(s):gsub("^Enum%.", "")
++        local cur = Enum
++        for seg in string.gmatch(path, "[^%.]+") do
++            cur = cur[seg]
++        end
++        return cur
++    end)
++    return ok and res or nil
++end
++
++local function sanitize(v)
++    local t = typeof(v)
++    if t == "Color3" then return { __t = "Color3", r = v.R, g = v.G, b = v.B } end
++    if t == "EnumItem" then return { __t = "Enum", v = tostring(v) } end
++    if t == "Vector3" then return { __t = "Vector3", x = v.X, y = v.Y, z = v.Z } end
++    if t == "table" then
++        local out = {}
++        for k, v2 in pairs(v) do
++            out[k] = sanitize(v2)
++        end
++        return out
++    end
++    return v
++end
++
++local function restore(v)
++    if type(v) ~= "table" then return v end
++    if v.__t == "Color3" then return Color3.new(v.r, v.g, v.b) end
++    if v.__t == "Enum" then return enumFromString(v.v) end
++    if v.__t == "Vector3" then return Vector3.new(v.x, v.y, v.z) end
++    local out = {}
++    for k, v2 in pairs(v) do
++        out[k] = restore(v2)
++    end
++    return out
++end
++
++local CFG_FILE = "WN_tongji_cfg.json"
++
++local function saveCfg()
++    if not okWrite or not _write then return end
++    pcall(function()
++        _write(CFG_FILE, HttpService:JSONEncode(sanitize(Settings)))
++    end)
++end
++
++local function loadCfg()
++    if not okRead or not okIsFile or not _isFile(CFG_FILE) then return end
++    local ok, txt = pcall(function() return _read(CFG_FILE) end)
++    if not ok then return end
++    local ok2, data = pcall(function() return HttpService:JSONDecode(txt) end)
++    if not ok2 or type(data) ~= "table" then return end
++    data = restore(data)
++    for k, v in pairs(data) do
++        if type(v) == "table" and type(Settings[k]) == "table" then
++            for k2, v2 in pairs(v) do
++                Settings[k][k2] = v2
++            end
++        end
++    end
++end
++
++-- ============================ UI 基础 ============================
++local TWEEN_IN = TweenInfo.new(0.35, Enum.EasingStyle.Quart, Enum.EasingDirection.Out)
++local ACCENT = Color3.fromRGB(255, 76, 118)
++local BG1 = Color3.fromRGB(15, 16, 24)
++local BG2 = Color3.fromRGB(24, 26, 38)
++local BG3 = Color3.fromRGB(34, 37, 52)
++local TEXT = Color3.fromRGB(235, 238, 250)
++local SUB = Color3.fromRGB(150, 156, 180)
++local UI_FONT = Enum.Font.GothamSemibold
++
++local function Create(class, props)
++    local i = Instance.new(class)
++    for k, v in next, props do
++        if k == "Parent" then
++            i.Parent = v
++        else
++            pcall(function() i[k] = v end)
++        end
++    end
++    return i
++end
++
++local function corner(i, r)
++    Create("UICorner", { Parent = i, CornerRadius = UDim.new(0, r) })
++end
++
++local function stroke(i, c, t)
++    Create("UIStroke", { Parent = i, Color = c or ACCENT, Thickness = t or 1, Transparency = 0.4 })
++end
++
++local function attachDrag(bar, onChange)
++    local dragging = false
++    local function update(pos)
++        local w = bar.AbsoluteSize.X
++        if w <= 0 then return end
++        local pct = math.clamp((pos.X - bar.AbsolutePosition.X) / w, 0, 1)
++        onChange(pct)
++    end
++    bar.InputBegan:Connect(function(input)
++        if input.UserInputType == Enum.UserInputType.MouseButton1 then
++            dragging = true
++            update(input.Position)
++        end
++    end)
++    UIS.InputEnded:Connect(function(input)
++        if input.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
++    end)
++    UIS.InputChanged:Connect(function(input)
++        if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
++            update(input.Position)
++        end
++    end)
++end
++
++local function SectionAPI(list)
++    local api = {}
++
++    function api:Toggle(opt)
++        opt = opt or {}
++        local holder = Create("Frame", { Parent = list, Size = UDim2.new(1, 0, 0, 26), BackgroundTransparency = 1 })
++        local label = Create("TextLabel", { Parent = holder, Size = UDim2.new(0.42, 0, 1, 0), BackgroundTransparency = 1, Text = opt.text or "开关", TextColor3 = TEXT, Font = UI_FONT, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left })
++        local keyLabel = Create("TextLabel", { Parent = holder, Position = UDim2.new(0.42, 0, 0, 0), Size = UDim2.new(0.18, 0, 1, 0), BackgroundTransparency = 1, TextColor3 = ACCENT, Font = UI_FONT, TextSize = 10, TextXAlignment = Enum.TextXAlignment.Right })
++        local btn = Create("TextButton", { Parent = holder, Position = UDim2.new(0.62, 0, 0.5, -9), Size = UDim2.fromOffset(40, 18), BackgroundColor3 = BG3, Text = "", AutoButtonColor = false })
++        corner(btn, 9)
++        local knob = Create("Frame", { Parent = btn, Size = UDim2.fromOffset(14, 14), Position = UDim2.fromOffset(3, 2), BackgroundColor3 = SUB })
++        corner(knob, 7)
++        local val = optValue(opt, false)
++        local bind = nil
++        local listening = false
++        local el = { Value = val, Keybind = nil }
++        local function renderKey()
++            keyLabel.Text = bind and tostring(bind):gsub("Enum.KeyCode%.", "") or ""
++        end
++        local function set(v, cb)
++            val = v
++            el.Value = v
++            btn.BackgroundColor3 = v and ACCENT or BG3
++            knob:TweenPosition(UDim2.fromOffset(v and 23 or 3, 2), "Out", "Quart", 0.18, true)
++            if opt.flag then setFlag(opt.flag, v) end
++            if cb ~= false and opt.callback then opt.callback(v) end
++        end
++        btn.InputEnded:Connect(function(input)
++            if input.UserInputType == Enum.UserInputType.MouseButton1 then
++                set(not val)
++            elseif input.UserInputType == Enum.UserInputType.MouseButton2 then
++                listening = true
++                keyLabel.Text = "…"
++            end
++        end)
++        UIS.InputBegan:Connect(function(input, gpe)
++            if listening and input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode ~= Enum.KeyCode.Unknown then
++                listening = false
++                if input.KeyCode == Enum.KeyCode.Backspace then
++                    bind = nil
++                else
++                    bind = input.KeyCode
++                end
++                el.Keybind = bind
++                renderKey()
++            elseif bind and not listening and not gpe and input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode == bind then
++                set(not val)
++            end
++        end)
++        set(val, false)
++        return el
++    end
++
++    function api:Slider(opt)
++        opt = opt or {}
++        local holder = Create("Frame", { Parent = list, Size = UDim2.new(1, 0, 0, 32), BackgroundTransparency = 1 })
++        local label = Create("TextLabel", { Parent = holder, Size = UDim2.new(1, 0, 0, 14), BackgroundTransparency = 1, Text = opt.text or "滑块", TextColor3 = SUB, Font = UI_FONT, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left })
++        local valLabel = Create("TextLabel", { Parent = holder, Size = UDim2.new(1, 0, 0, 14), BackgroundTransparency = 1, TextColor3 = TEXT, Font = UI_FONT, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Right })
++        local bar = Create("TextButton", { Parent = holder, Position = UDim2.new(0, 0, 0, 18), Size = UDim2.new(1, 0, 0, 8), BackgroundColor3 = BG3, Text = "", AutoButtonColor = false })
++        corner(bar, 4)
++        local fill = Create("Frame", { Parent = bar, Size = UDim2.fromScale(0, 1), BackgroundColor3 = ACCENT })
++        corner(fill, 4)
++        local knob = Create("Frame", { Parent = bar, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0, 0.5), Size = UDim2.fromOffset(12, 12), BackgroundColor3 = Color3.new(1, 1, 1) })
++        corner(knob, 6)
++        local val = optValue(opt, opt.min or 0)
++        local el = { Value = val }
++        local function set(v, cb)
++            val = math.clamp(v, opt.min, opt.max)
++            el.Value = val
++            local pct = (val - opt.min) / (opt.max - opt.min)
++            fill.Size = UDim2.fromScale(pct, 1)
++            knob.Position = UDim2.fromScale(pct, 0.5)
++            valLabel.Text = tostring(math.floor(val * 100 + 0.5) / 100) .. (opt.suffix or "")
++            if opt.flag then setFlag(opt.flag, val) end
++            if cb ~= false and opt.callback then opt.callback(val) end
++        end
++        attachDrag(bar, function(pct)
++            set(opt.min + (opt.max - opt.min) * pct)
++        end)
++        set(val, false)
++        return el
++    end
++
++    function api:Dropdown(opt)
++        opt = opt or {}
++        local holder = Create("Frame", { Parent = list, Size = UDim2.new(1, 0, 0, 28), BackgroundTransparency = 1 })
++        local label = Create("TextLabel", { Parent = holder, Size = UDim2.new(0.4, 0, 1, 0), BackgroundTransparency = 1, Text = opt.text or "下拉", TextColor3 = SUB, Font = UI_FONT, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left })
++        local btn = Create("TextButton", { Parent = holder, Position = UDim2.new(0.4, 0, 0, 0), Size = UDim2.new(0.6, 0, 1, 0), BackgroundColor3 = BG3, TextColor3 = TEXT, Font = UI_FONT, TextSize = 12, AutoButtonColor = false })
++        corner(btn, 6)
++        local expand = Create("Frame", { Parent = holder, Position = UDim2.new(0.4, 0, 0, 28), Size = UDim2.new(0.6, 0, 0, 0), BackgroundColor3 = BG2, ClipsDescendants = true })
++        corner(expand, 6)
++        Create("UIListLayout", { Parent = expand, SortOrder = Enum.SortOrder.LayoutOrder })
++        local opened = false
++        local val = optValue(opt, opt.list[1])
++        local el = { Value = val }
++        local function open()
++            opened = true
++            holder.ZIndex = 3
++            expand.ZIndex = 5
++            TweenService:Create(expand, TweenInfo.new(0.22, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), { Size = UDim2.new(0.6, 0, 0, #opt.list * 22) }):Play()
++        end
++        local function close()
++            opened = false
++            holder.ZIndex = 1
++            TweenService:Create(expand, TweenInfo.new(0.18, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), { Size = UDim2.new(0.6, 0, 0, 0) }):Play()
++        end
++        local function set(v, cb)
++            val = v
++            el.Value = v
++            btn.Text = (opt.text or "") .. ": " .. tostring(v)
++            if opt.flag then setFlag(opt.flag, v) end
++            for _, child in ipairs(expand:GetChildren()) do
++                if child.optv then
++                    child.TextColor3 = child.optv == v and ACCENT or SUB
++                end
++            end
++            close()
++            if cb ~= false and opt.callback then opt.callback(v) end
++        end
++        btn.Activated:Connect(function()
++            if opened then close() else open() end
++        end)
++        for _, item in ipairs(opt.list) do
++            local ob = Create("TextButton", { Parent = expand, Size = UDim2.new(1, 0, 0, 22), BackgroundTransparency = 1, Text = item, TextColor3 = SUB, Font = UI_FONT, TextSize = 12, AutoButtonColor = false })
++            ob.optv = item
++            ob.Activated:Connect(function() set(item) end)
++        end
++        set(val, false)
++        return el
++    end
++
++    function api:ColorPicker(opt)
++        opt = opt or {}
++        local holder = Create("Frame", { Parent = list, Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1 })
++        local label = Create("TextLabel", { Parent = holder, Size = UDim2.new(0.4, 0, 1, 0), BackgroundTransparency = 1, Text = opt.text or "颜色", TextColor3 = SUB, Font = UI_FONT, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left })
++        local btn = Create("TextButton", { Parent = holder, Position = UDim2.new(0.4, 0, 0, 0), Size = UDim2.new(0.6, 0, 1, 0), BackgroundColor3 = BG3, Text = "     点击调色", TextColor3 = TEXT, Font = UI_FONT, TextSize = 12, AutoButtonColor = false })
++        corner(btn, 6)
++        local swatch = Create("Frame", { Parent = btn, Position = UDim2.new(0, 6, 0.5, -7), Size = UDim2.fromOffset(14, 14), BackgroundColor3 = Color3.new(1, 1, 1) })
++        corner(swatch, 4)
++        local expand = Create("Frame", { Parent = holder, Position = UDim2.new(0.4, 0, 0, 30), Size = UDim2.new(0.6, 0, 0, 0), BackgroundColor3 = BG2, ClipsDescendants = true })
++        corner(expand, 6)
++        Create("UIListLayout", { Parent = expand, Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder })
++        local opened = false
++        local cur = optValue(opt, Color3.fromRGB(255, 76, 118))
++        local r, g, b = cur.R * 255, cur.G * 255, cur.B * 255
++        local function update()
++            cur = Color3.fromRGB(math.clamp(math.floor(r + 0.5), 0, 255), math.clamp(math.floor(g + 0.5), 0, 255), math.clamp(math.floor(b + 0.5), 0, 255))
++            swatch.BackgroundColor3 = cur
++            if opt.flag then setFlag(opt.flag, cur) end
++            if opt.callback then opt.callback(cur) end
++        end
++        local function makeRow(name, getter, setter)
++            local rf = Create("Frame", { Parent = expand, Size = UDim2.new(1, -8, 0, 22), Position = UDim2.new(0, 4, 0, 0), BackgroundTransparency = 1 })
++            local lb = Create("TextLabel", { Parent = rf, Size = UDim2.new(0, 20, 1, 0), BackgroundTransparency = 1, Text = name, TextColor3 = SUB, Font = UI_FONT, TextSize = 11 })
++            local vLabel = Create("TextLabel", { Parent = rf, Position = UDim2.new(1, -26, 0, 0), Size = UDim2.new(0, 26, 1, 0), BackgroundTransparency = 1, TextColor3 = TEXT, Font = UI_FONT, TextSize = 10, TextXAlignment = Enum.TextXAlignment.Right })
++            local bar = Create("TextButton", { Parent = rf, Position = UDim2.new(0, 22, 0.5, -4), Size = UDim2.new(1, -48, 0, 8), BackgroundColor3 = BG3, Text = "", AutoButtonColor = false })
++            corner(bar, 4)
++            local fill = Create("Frame", { Parent = bar, Size = UDim2.fromScale(0, 1), BackgroundColor3 = ACCENT })
++            corner(fill, 4)
++            local knob = Create("Frame", { Parent = bar, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0, 0.5), Size = UDim2.fromOffset(10, 10), BackgroundColor3 = Color3.new(1, 1, 1) })
++            corner(knob, 5)
++            local function setPct(p)
++                setter(p * 255)
++                fill.Size = UDim2.fromScale(p, 1)
++                knob.Position = UDim2.fromScale(p, 0.5)
++                vLabel.Text = tostring(math.floor(p * 255))
++                update()
++            end
++            setPct(getter() / 255)
++            attachDrag(bar, setPct)
++        end
++        makeRow("R", function() return r end, function(v) r = v end)
++        makeRow("G", function() return g end, function(v) g = v end)
++        makeRow("B", function() return b end, function(v) b = v end)
++        local function open()
++            opened = true
++            holder.ZIndex = 3
++            expand.ZIndex = 5
++            TweenService:Create(expand, TweenInfo.new(0.22, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), { Size = UDim2.new(0.6, 0, 0, 82) }):Play()
++        end
++        local function close()
++            opened = false
++            holder.ZIndex = 1
++            TweenService:Create(expand, TweenInfo.new(0.18, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), { Size = UDim2.new(0.6, 0, 0, 0) }):Play()
++        end
++        btn.Activated:Connect(function()
++            if opened then close() else open() end
++        end)
++        update()
++        return { Value = cur }
++    end
++
++    function api:Keybind(opt)
++        opt = opt or {}
++        local holder = Create("Frame", { Parent = list, Size = UDim2.new(1, 0, 0, 26), BackgroundTransparency = 1 })
++        local label = Create("TextLabel", { Parent = holder, Size = UDim2.new(0.5, 0, 1, 0), BackgroundTransparency = 1, Text = opt.text or "按键", TextColor3 = SUB, Font = UI_FONT, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left })
++        local btn = Create("TextButton", { Parent = holder, Position = UDim2.new(0.5, 0, 0, 0), Size = UDim2.new(0.5, 0, 1, 0), BackgroundColor3 = BG3, TextColor3 = TEXT, Font = UI_FONT, TextSize = 12, AutoButtonColor = false })
++        corner(btn, 6)
++        local cur = optValue(opt, nil)
++        local listening = false
++        local el = { Value = cur }
++        local function render()
++            btn.Text = listening and "按任意键…" or (cur and tostring(cur):gsub("Enum.KeyCode%.", "") or "未绑定")
++        end
++        btn.Activated:Connect(function()
++            listening = true
++            render()
++        end)
++        UIS.InputBegan:Connect(function(input)
++            if not listening then return end
++            if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
++            if input.KeyCode == Enum.KeyCode.Unknown then return end
++            listening = false
++            if input.KeyCode == Enum.KeyCode.Backspace then cur = nil else cur = input.KeyCode end
++            el.Value = cur
++            if opt.flag then setFlag(opt.flag, cur) end
++            render()
++            if opt.callback then opt.callback(cur) end
++        end)
++        render()
++        return el
++    end
++
++    function api:Button(opt)
++        opt = opt or {}
++        local btn = Create("TextButton", { Parent = list, Size = UDim2.new(1, 0, 0, 26), BackgroundColor3 = opt.color or BG3, Text = opt.text or "按钮", TextColor3 = TEXT, Font = UI_FONT, TextSize = 13, AutoButtonColor = false })
++        corner(btn, 7)
++        btn.Activated:Connect(function()
++            if opt.callback then opt.callback() end
++        end)
++        return btn
++    end
++
++    function api:Label(opt)
++        opt = opt or {}
++        local lb = Create("TextLabel", { Parent = list, Size = UDim2.new(1, 0, 0, 16), BackgroundTransparency = 1, Text = opt.text or "", TextColor3 = opt.color or SUB, Font = opt.font or UI_FONT, TextSize = opt.size or 12, TextXAlignment = Enum.TextXAlignment.Left, TextWrapped = true, AutomaticSize = Enum.AutomaticSize.Y })
++        return lb
++    end
++
++    function api:Textbox(opt)
++        opt = opt or {}
++        local holder = Create("Frame", { Parent = list, Size = UDim2.new(1, 0, 0, 26), BackgroundTransparency = 1 })
++        local lb = Create("TextLabel", { Parent = holder, Size = UDim2.new(0.4, 0, 1, 0), BackgroundTransparency = 1, Text = opt.text or "输入", TextColor3 = SUB, Font = UI_FONT, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left })
++        local tb = Create("TextBox", { Parent = holder, Position = UDim2.new(0.4, 0, 0, 0), Size = UDim2.new(0.6, 0, 1, 0), BackgroundColor3 = BG3, Text = opt.default or "", PlaceholderText = opt.placeholder or "", PlaceholderColor3 = SUB, TextColor3 = TEXT, Font = UI_FONT, TextSize = 12, ClearTextOnFocus = false })
++        corner(tb, 6)
++        tb.FocusLost:Connect(function()
++            if opt.callback then opt.callback(tb.Text) end
++        end)
++        return tb
++    end
++
++    function api:PlayerList(opt)
++        opt = opt or {}
++        local holder = Create("Frame", { Parent = list, Size = UDim2.new(1, 0, 0, 132), BackgroundColor3 = BG2 })
++        corner(holder, 8)
++        local top = Create("Frame", { Parent = holder, Size = UDim2.new(1, 0, 0, 20), BackgroundTransparency = 1 })
++        local t1 = Create("TextLabel", { Parent = top, Position = UDim2.new(0, 8, 0, 0), Size = UDim2.new(0.5, 0, 1, 0), BackgroundTransparency = 1, Text = "玩家列表", TextColor3 = TEXT, Font = UI_FONT, TextSize = 11, TextXAlignment = Enum.TextXAlignment.Left })
++        local refreshBtn = Create("TextButton", { Parent = top, Position = UDim2.new(1, -48, 0.5, -7), Size = UDim2.fromOffset(40, 14), Text = "刷新", BackgroundColor3 = BG3, TextColor3 = TEXT, Font = UI_FONT, TextSize = 10, AutoButtonColor = false })
++        corner(refreshBtn, 4)
++        local scroll = Create("ScrollingFrame", { Parent = holder, Position = UDim2.new(0, 4, 0, 22), Size = UDim2.new(1, -8, 1, -26), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 2, ScrollBarImageColor3 = ACCENT, ScrollBarImageTransparency = 0.3, CanvasSize = UDim2.new(0, 0, 0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollingDirection = Enum.ScrollingDirection.Y })
++        Create("UIListLayout", { Parent = scroll, Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder })
++        local function refresh()
++            for _, c in ipairs(scroll:GetChildren()) do
++                if c:IsA("Frame") then c:Destroy() end
++            end
++            for _, p in ipairs(Players:GetPlayers()) do
++                local row = Create("Frame", { Parent = scroll, Size = UDim2.new(1, 0, 0, 18), BackgroundTransparency = 1 })
++                local nm = Create("TextLabel", { Parent = row, Size = UDim2.new(1, -46, 1, 0), BackgroundTransparency = 1, Text = p.Name .. (p == Player and " (你)" or ""), TextColor3 = p == Player and ACCENT or SUB, Font = UI_FONT, TextSize = 11, TextXAlignment = Enum.TextXAlignment.Left })
++                local tp = Create("TextButton", { Parent = row, Position = UDim2.new(1, -44, 0.5, -7), Size = UDim2.fromOffset(44, 14), Text = "传送", BackgroundColor3 = BG3, TextColor3 = TEXT, Font = UI_FONT, TextSize = 10, AutoButtonColor = false })
++                corner(tp, 4)
++                tp.Activated:Connect(function()
++                    if opt.onTeleport then opt.onTeleport(p) end
++                end)
++            end
++        end
++        refreshBtn.Activated:Connect(refresh)
++        task.spawn(function()
++            while not unloaded do
++                task.wait(4)
++                if not holder.Parent then break end
++                refresh()
++            end
++        end)
++        refresh()
++        return holder
++    end
++
++    return api
++end
++
++local Library = {}
++
++function Library.CreateWindow(opts)
++    local g = Create("ScreenGui", {
++        Parent = coreParent(),
++        Name = "WN_" .. tostring(math.random(1000000, 9999999)),
++        ResetOnSpawn = false,
++        IgnoreGuiInset = true,
++    })
++    pcall(function()
++        local okS, s = pcall(function() return syn end)
++        if okS and s and s.protect_gui then s.protect_gui(g) end
++    end)
++
++    local container = Create("Frame", {
++        Parent = g,
++        AnchorPoint = Vector2.new(0.5, 0.5),
++        Position = UDim2.fromScale(0.5, 0.48),
++        Size = UDim2.fromOffset(633, 412),
++        BackgroundColor3 = BG1,
++        GroupTransparency = 1,
++        Active = true,
++    })
++    corner(container, 12)
++    stroke(container, ACCENT, 1.5)
++    Create("UIGradient", { Parent = container, Rotation = 45, Color = ColorSequence.new{ ColorSequenceKeypoint.new(0, BG1), ColorSequenceKeypoint.new(1, Color3.fromRGB(18, 19, 30)) } })
++
++    local title = Create("Frame", { Parent = container, Size = UDim2.new(1, 0, 0, 36), BackgroundTransparency = 1 })
++    local titleTxt = Create("TextLabel", { Parent = title, Position = UDim2.new(0, 12, 0, 0), Size = UDim2.new(1, -70, 1, 0), BackgroundTransparency = 1, Text = opts.title or "脚本", TextColor3 = TEXT, Font = Enum.Font.GothamBold, TextSize = 14, TextXAlignment = Enum.TextXAlignment.Left })
++    local minBtn = Create("TextButton", { Parent = title, Position = UDim2.new(1, -62, 0.5, -9), Size = UDim2.fromOffset(24, 18), Text = "—", BackgroundColor3 = BG3, TextColor3 = TEXT, Font = UI_FONT, TextSize = 12, AutoButtonColor = false })
++    corner(minBtn, 5)
++    local closeBtn = Create("TextButton", { Parent = title, Position = UDim2.new(1, -32, 0.5, -9), Size = UDim2.fromOffset(24, 18), Text = "✕", BackgroundColor3 = ACCENT, TextColor3 = Color3.new(1, 1, 1), Font = UI_FONT, TextSize = 12, AutoButtonColor = false })
++    corner(closeBtn, 5)
++
++    local body = Create("Frame", { Parent = container, Position = UDim2.new(0, 0, 0, 36), Size = UDim2.new(1, 0, 1, -36), BackgroundTransparency = 1, ClipsDescendants = true })
++    local tabBar = Create("Frame", { Parent = body, Size = UDim2.new(0, 128, 1, 0), BackgroundColor3 = BG2 })
++    Create("UIListLayout", { Parent = tabBar, Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder })
++    Create("UIPadding", { Parent = tabBar, PaddingTop = UDim.new(0, 6) })
++    local content = Create("Frame", { Parent = body, Position = UDim2.new(0, 128, 0, 0), Size = UDim2.new(1, -128, 1, 0), BackgroundTransparency = 1 })
++
++    -- 拖拽
++    local dragging, dragStart = false, nil
++    title.InputBegan:Connect(function(input)
++        if input.UserInputType == Enum.UserInputType.MouseButton1 then
++            dragging = true
++            dragStart = input.Position - container.AbsolutePosition
++        end
++    end)
++    UIS.InputEnded:Connect(function(input)
++        if input.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
++    end)
++    UIS.InputChanged:Connect(function(input)
++        if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
++            container.Position = UDim2.fromOffset(input.Position.X - dragStart.X, input.Position.Y - dragStart.Y)
++        end
++    end)
++
++    -- 最小化
++    local minimized = false
++    minBtn.Activated:Connect(function()
++        minimized = not minimized
++        minBtn.Text = minimized and "▢" or "—"
++        body.Visible = not minimized
++        TweenService:Create(container, TweenInfo.new(0.3, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), { Size = UDim2.fromOffset(633, minimized and 38 or 412) }):Play()
++    end)
++
++    -- 显示/隐藏
++    local visible = true
++    local function setWindowVisible(v)
++        if v == visible then return end
++        visible = v
++        container.Visible = true
++        if v then
++            TweenService:Create(container, TweenInfo.new(0.3, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), { GroupTransparency = 0 }):Play()
++        else
++            TweenService:Create(container, TweenInfo.new(0.22, Enum.EasingStyle.Quart, Enum.EasingDirection.In), { GroupTransparency = 1 }):Play()
++            task.delay(0.24, function()
++                if not visible then container.Visible = false end
++            end)
++        end
++    end
++    closeBtn.Activated:Connect(function() setWindowVisible(false) end)
++
++    -- 页面
++    local pages = {}
++    local selected = nil
++    local function selectTab(btn, page)
++        if selected then selected.Visible = false end
++        page.Visible = true
++        selected = page
++        for b, p in pairs(pages) do
++            local isSel = (p == page)
++            b.BackgroundColor3 = isSel and BG3 or BG2
++            b.TextColor3 = isSel and TEXT or SUB
++            b.accentBar.BackgroundTransparency = isSel and 0 or 1
++        end
++    end
++
++    local function newTab(icon, name)
++        local btn = Create("TextButton", {
++            Parent = tabBar,
++            Size = UDim2.new(1, -10, 0, 34),
++            Position = UDim2.new(0, 5, 0, 0),
++            BackgroundColor3 = BG2,
++            Text = "  " .. icon .. "  " .. name,
++            TextColor3 = SUB,
++            Font = UI_FONT,
++            TextSize = 13,
++            TextXAlignment = Enum.TextXAlignment.Left,
++            AutoButtonColor = false,
++        })
++        corner(btn, 8)
++        local accentBar = Create("Frame", { Parent = btn, Position = UDim2.new(0, 0, 0, 8), Size = UDim2.new(0, 3, 0, 18), BackgroundColor3 = ACCENT, BackgroundTransparency = 1 })
++        corner(accentBar, 2)
++        btn.accentBar = accentBar
++
++        local page = Create("ScrollingFrame", {
++            Parent = content,
++            Size = UDim2.new(1, 0, 1, 0),
++            BackgroundTransparency = 1,
++            BorderSizePixel = 0,
++            ScrollBarThickness = 2,
++            ScrollBarImageColor3 = ACCENT,
++            ScrollBarImageTransparency = 0.3,
++            CanvasSize = UDim2.new(0, 0, 0, 0),
++            AutomaticCanvasSize = Enum.AutomaticSize.Y,
++            ScrollingDirection = Enum.ScrollingDirection.Y,
++            Visible = false,
++        })
++        Create("UIListLayout", { Parent = page, Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder })
++        Create("UIPadding", { Parent = page, PaddingLeft = UDim.new(0, 4), PaddingRight = UDim.new(0, 4), PaddingTop = UDim.new(0, 6) })
++
++        pages[btn] = page
++        btn.Activated:Connect(function() selectTab(btn, page) end)
++        if not selected then selectTab(btn, page) end
++
++        local tabObj = {}
++        function tabObj:Section(secName)
++            local sec = Create("Frame", { Parent = page, Size = UDim2.new(1, -16, 0, 0), Position = UDim2.new(0, 8, 0, 0), BackgroundTransparency = 1, AutomaticSize = Enum.AutomaticSize.Y })
++            local secLayout = Create("UIListLayout", { Parent = sec, Padding = UDim.new(0, 5), SortOrder = Enum.SortOrder.LayoutOrder })
++            local head = Create("TextLabel", { Parent = sec, Size = UDim2.new(1, 0, 0, 16), BackgroundTransparency = 1, Text = secName, TextColor3 = ACCENT, Font = Enum.Font.GothamBold, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left })
++            local listFrame = Create("Frame", { Parent = sec, Size = UDim2.new(1, 0, 0, 0), BackgroundTransparency = 1, AutomaticSize = Enum.AutomaticSize.Y })
++            Create("UIListLayout", { Parent = listFrame, Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder })
++            return SectionAPI(listFrame)
++        end
++        return tabObj
++    end
++
++    -- 出场动画
++    container.Size = UDim2.fromOffset(633 * 0.96, 412 * 0.96)
++    task.defer(function()
++        TweenService:Create(container, TweenInfo.new(0.45, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { GroupTransparency = 0, Size = UDim2.fromOffset(633, 412) }):Play()
++    end)
++
++    return {
++        gui = g,
++        Tab = newTab,
++        SetVisible = setWindowVisible,
++        GetVisible = function() return visible end,
++    }
++end
++
++-- ============================ 绘制 ============================
++local function newDraw(t)
++    if not DrawingLib then return nil end
++    local ok, d = pcall(function() return DrawingLib.new(t) end)
++    if not ok or not d then return nil end
++    pcall(function() d.Visible = false end)
++    if t == "Line" then
++        pcall(function() d.From = Vector2.new() end)
++        pcall(function() d.To = Vector2.new() end)
++    elseif t == "Text" then
++        pcall(function() d.Text = "" end)
++        pcall(function() d.Size = 13 end)
++        pcall(function() d.Center = true end)
++        pcall(function() d.Outline = true end)
++    else
++        pcall(function() d.Position = Vector2.new() end)
++        pcall(function() d.Size = Vector2.new() end)
++        pcall(function() d.Thickness = 1.2 end)
++        if t == "Circle" then
++            pcall(function() d.Radius = 100 end)
++            pcall(function() d.NumSides = 80 end)
++            pcall(function() d.Filled = false end)
++        end
++    end
++    return d
++end
++
++-- ============================ 功能函数 ============================
++local function getCharRoot(char)
++    return char and char:FindFirstChild("HumanoidRootPart") or nil
++end
++
++local function tpToCF(cf)
++    local char = Player.Character
++    if not char then return end
++    local ok = pcall(function() char:PivotTo(cf) end)
++    if not ok then
++        ok = pcall(function() char:SetPrimaryPartCFrame(cf) end)
++    end
++    if not ok then
++        pcall(function()
++            local hum = char:FindFirstChildOfClass("Humanoid")
++            if hum then hum:MoveTo(cf.Position) end
++        end)
++    end
++end
++
++-- 自瞄目标
++local function findTarget(fov, ignoreFov)
++    local center = Camera.ViewportSize / 2
++    local best, bestD = nil, math.huge
++    local myTeam = Player.Team
++    for _, p in ipairs(Players:GetPlayers()) do
++        local valid = true
++        if p == Player then valid = false end
++        if valid and S.aim.team and myTeam and p.Team == myTeam then valid = false end
++        if valid and S.aim.friends then
++            local okF, isF = pcall(function() return p:IsFriendsWith(Player) end)
++            if okF and isF then valid = false end
++        end
++        local char = valid and p.Character or nil
++        local hum = char and char:FindFirstChildOfClass("Humanoid") or nil
++        local part = char and (char:FindFirstChild(S.aim.part) or char:FindFirstChild("Head")) or nil
++        if valid and hum and hum.Health > 0 and part then
++            local sp, vis = Camera:WorldToViewportPoint(part.Position)
++            if vis then
++                local d = (Vector2.new(sp.X, sp.Y) - center).Magnitude
++                if d <= (ignoreFov and 1e9 or fov) then
++                    local blocked = false
++                    if S.aim.wall then
++                        local okW, hit = pcall(function()
++                            local params = RaycastParams.new()
++                            params.FilterType = Enum.RaycastFilterType.Blacklist
++                            if Player.Character then params.FilterDescendantsInstances = { Player.Character } end
++                            return workspace:Raycast(Camera.CFrame.Position, (part.Position - Camera.CFrame.Position).Unit * 1000, params)
++                        end)
++                        if okW and hit and hit.Instance and hit.Instance.Parent ~= char then blocked = true end
++                    end
++                    if not blocked and d < bestD then
++                        best, bestD = part, d
++                    end
++                end
++            end
++        end
++    end
++    return best
++end
++
++local lastShotT = 0
++local lastTriggerT = 0
++local lastJumpT = 0
++local lastBHopT = 0
++local wasFlying = false
++
++local function pressMouse()
++    task.spawn(function()
++        pcall(function() game:GetService("VirtualInputManager"):SendMouseButtonEvent(0, 0, 0, true, game, 0) end)
++        task.wait(0.05)
++        pcall(function() game:GetService("VirtualInputManager"):SendMouseButtonEvent(0, 0, 0, false, game, 0) end)
++    end)
++end
++
++local function activateTool()
++    local char = Player.Character
++    local tool = char and char:FindFirstChildOfClass("Tool") or nil
++    if tool then
++        pcall(function() tool:Activate() end)
++    else
++        pressMouse()
++    end
++end
++
++local function triggerStep()
++    if os.clock() - lastTriggerT < 0.12 then return end
++    if findTarget(S.aim.fov, false) then
++        lastTriggerT = os.clock()
++        activateTool()
++    end
++end
++
++-- 静默自瞄 (弹道重定向)
++local function setupSilentAim()
++    local ok, res = pcall(function()
++        return hookmetamethod(game, "__namecall", NC(function(self, ...)
++            if not S.aim.enabled or not S.aim.silent or not oldNamecall then
++                if oldNamecall then return oldNamecall(self, ...) end
++                return nil
++            end
++            local args = { ... }
++            local okM, method = pcall(getnamecallmethod)
++            if okM and method then
++                local target = findTarget(0, true)
++                if target then
++                    if self == workspace and (method == "FindPartOnRayWithIgnoreList" or method == "FindPartOnRay" or method == "Raycast") then
++                        local ray = args[1]
++                        if typeof(ray) == "Ray" then
++                            local mag = ray.Direction.Magnitude
++                            args[1] = Ray.new(ray.Origin, (target.Position - ray.Origin).Unit * (mag > 0 and mag or 3000))
++                        end
++                    elseif typeof(self) == "Instance" then
++                        local isCam = pcall(function() return self:IsA("Camera") end)
++                        if isCam and (method == "ScreenPointToRay" or method == "ViewportPointToRay") then
++                            return Ray.new(self.CFrame.Position, (target.Position - self.CFrame.Position).Unit * 5000)
++                        end
++                    end
++                end
++            end
++            return oldNamecall(self, unpack(args))
++        end))
++    end)
++    if ok then oldNamecall = res end
++end
++
++-- 透视
++local function getEsp(p)
++    if not espObjs[p] then
++        espObjs[p] = {
++            box = newDraw("Square"),
++            name = newDraw("Text"),
++            tracer = newDraw("Line"),
++            hpBg = newDraw("Square"),
++            hp = newDraw("Square"),
++        }
++    end
++    return espObjs[p]
++end
++
++local function hideEsp(o)
++    for _, d in pairs(o) do
++        if d then pcall(function() d.Visible = false end) end
++    end
++end
++
++local function hideAllEsp()
++    for _, o in pairs(espObjs) do hideEsp(o) end
++end
++
++local function setDraw(d, props)
++    if not d then return end
++    pcall(function()
++        d.Visible = true
++        for k, v in pairs(props) do d[k] = v end
++    end)
++end
++
++local function espStep()
++    local camPos = Camera.CFrame.Position
++    local vs = Camera.ViewportSize
++    local color = S.esp.color
++    for p, o in pairs(espObjs) do
++        if not p.Parent then
++            espObjs[p] = nil
++            hideEsp(o)
++            for _, d in pairs(o) do
++                if d then pcall(function() d:Remove() end) end
++            end
++        end
++    end
++    for _, p in ipairs(Players:GetPlayers()) do
++        if p ~= Player then
++            if not (S.esp.team and Player.Team and p.Team == Player.Team) then
++                local o = getEsp(p)
++                local char = p.Character
++                if not char then
++                    hideEsp(o)
++                else
++                    local root = char:FindFirstChild("HumanoidRootPart")
++                    local head = char:FindFirstChild("Head")
++                    local hum = char:FindFirstChildOfClass("Humanoid")
++                    if not root or not head or not hum or hum.Health <= 0 then
++                        hideEsp(o)
++                    else
++                        local headPos, headVis = Camera:WorldToViewportPoint(head.Position + Vector3.new(0, 0.6, 0))
++                        local footPos, footVis = Camera:WorldToViewportPoint(root.Position - Vector3.new(0, 3, 0))
++                        local rootPos = Camera:WorldToViewportPoint(root.Position)
++                        if not headVis or not footVis then
++                            hideEsp(o)
++                        else
++                            local h = footPos.Y - headPos.Y
++                            local w = h * 0.45
++                            local bx = headPos.X - w / 2
++                            if S.esp.box and o.box then
++                                setDraw(o.box, { Color = color, Transparency = 1, Thickness = 1.5, Position = Vector2.new(bx, headPos.Y), Size = Vector2.new(w, h) })
++                            elseif o.box then
++                                pcall(function() o.box.Visible = false end)
++                            end
++                            if S.esp.tracer and o.tracer then
++                                setDraw(o.tracer, { Color = color, Transparency = 0.7, From = Vector2.new(vs.X / 2, vs.Y), To = Vector2.new(rootPos.X, rootPos.Y) })
++                            elseif o.tracer then
++                                pcall(function() o.tracer.Visible = false end)
++                            end
++                            if S.esp.name and o.name then
++                                local dist = math.floor((root.Position - camPos).Magnitude)
++                                setDraw(o.name, { Color = color, Transparency = 1, Text = p.Name .. " [" .. dist .. "m]", Size = 13, Center = true, Outline = true, Position = Vector2.new(headPos.X, headPos.Y - 16) })
++                            elseif o.name then
++                                pcall(function() o.name.Visible = false end)
++                            end
++                            if S.esp.health and o.hpBg and o.hp then
++                                local pct = math.clamp(hum.Health / hum.MaxHealth, 0, 1)
++                                setDraw(o.hpBg, { Color = Color3.new(0.1, 0.1, 0.1), Transparency = 1, Position = Vector2.new(bx - 5, headPos.Y), Size = Vector2.new(3, h) })
++                                setDraw(o.hp, { Color = Color3.fromRGB(255 * (1 - pct), 255 * pct, 0), Transparency = 1, Position = Vector2.new(bx - 5, headPos.Y + h * (1 - pct)), Size = Vector2.new(3, h * pct) })
++                            else
++                                if o.hpBg then pcall(function() o.hpBg.Visible = false end) end
++                                if o.hp then pcall(function() o.hp.Visible = false end) end
++                            end
++                        end
++                    end
++                end
++            end
++        end
++    end
++end
++
++-- 飞行
++local function flyStep(dt, root, hum)
++    hum.PlatformStand = true
++    local dir = Vector3.new()
++    local cf = Camera.CFrame
++    if UIS:IsKeyDown(Enum.KeyCode.W) then dir = dir + cf.LookVector end
++    if UIS:IsKeyDown(Enum.KeyCode.S) then dir = dir - cf.LookVector end
++    if UIS:IsKeyDown(Enum.KeyCode.A) then dir = dir - cf.RightVector end
++    if UIS:IsKeyDown(Enum.KeyCode.D) then dir = dir + cf.RightVector end
++    if UIS:IsKeyDown(Enum.KeyCode.Space) then dir = dir + Vector3.new(0, 1, 0) end
++    if UIS:IsKeyDown(Enum.KeyCode.LeftControl) then dir = dir - Vector3.new(0, 1, 0) end
++    if dir.Magnitude > 0 then dir = dir.Unit end
++    root.CFrame = root.CFrame + dir * S.move.flyspeed * dt
++    pcall(function() root.Velocity = Vector3.new() end)
++end
++
++-- 世界
++local origLight = nil
++local function fullbrightApply()
++    pcall(function()
++        Lighting.Ambient = Color3.new(1, 1, 1)
++        Lighting.Brightness = 2
++        Lighting.ClockTime = 12
++        Lighting.FogEnd = 100000
++        Lighting.FogStart = 0
++        Lighting.OutdoorAmbient = Color3.new(1, 1, 1)
++        Lighting.GlobalShadows = false
++    end)
++end
++
++local function setFullbright(on)
++    if on then
++        if not origLight then
++            origLight = {
++                Lighting.Ambient, Lighting.Brightness, Lighting.ClockTime,
++                Lighting.FogEnd, Lighting.FogStart, Lighting.OutdoorAmbient, Lighting.GlobalShadows,
++            }
++        end
++        fullbrightApply()
++    elseif origLight then
++        pcall(function()
++            Lighting.Ambient = origLight[1]
++            Lighting.Brightness = origLight[2]
++            Lighting.ClockTime = origLight[3]
++            Lighting.FogEnd = origLight[4]
++            Lighting.FogStart = origLight[5]
++            Lighting.OutdoorAmbient = origLight[6]
++            Lighting.GlobalShadows = origLight[7]
++        end)
++        origLight = nil
++    end
++end
++
++local function removeEffects()
++    for _, n in ipairs({ "Fog", "ColorCorrection", "Bloom", "Blur", "DepthOfField", "SunRays", "Atmosphere" }) do
++        pcall(function()
++            local e = Lighting:FindFirstChild(n)
++            if e then e:Destroy() end
++        end)
++    end
++    pcall(function() Lighting.GlobalShadows = false end)
++    pcall(function()
++        workspace.Terrain.WaterWaveSize = 0
++        workspace.Terrain.WaterWaveSpeed = 0
++        workspace.Terrain.WaterTransparency = 1
++    end)
++    notify("已优化", "移除雾效 / 后期特效")
++end
++
++local function fpsBoost()
++    pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel.Level01 end)
++    pcall(function() Lighting.GlobalShadows = false end)
++    pcall(function()
++        local ter = workspace:FindFirstChildOfClass("Terrain")
++        if ter then ter.Decoration = false end
++    end)
++    pcall(function()
++        for _, v in ipairs(workspace:GetDescendants()) do
++            if v:IsA("ParticleEmitter") then v.Enabled = false end
++            if v:IsA("Smoke") or v:IsA("Fire") then v.Enabled = false end
++        end
++    end)
++    notify("已优化", "低画质 · 关粒子 · 关阴影")
++end
++
++local function applyThirdPerson()
++    pcall(function()
++        Player.CameraMode = Enum.CameraMode.Classic
++        Player.CameraMaxZoomDistance = 400
++        Player.CameraMinZoomDistance = 0.5
++    end)
++end
++
++-- 网络
++local function httpGet(url)
++    local f = game.HttpGetAsync
++    if f then
++        local ok, body = pcall(function() return f(game, url) end)
++        if ok and body then return body end
++    end
++    local okS, sr = pcall(function() return syn.request end)
++    if okS and sr then
++        local ok2, res = pcall(function() return sr({ Url = url, Method = "GET" }) end)
++        if ok2 and res and res.Body then return res.Body end
++    end
++    local okR, rq = pcall(function() return request end)
++    if okR and rq then
++        local ok3, res = pcall(function() return rq({ Url = url, Method = "GET" }) end)
++        if ok3 and res and res.Body then return res.Body end
++    end
++    return nil
++end
++
++local function rejoin()
++    pcall(function() TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId) end)
++end
++
++local function serverHop()
++    task.spawn(function()
++        local ok, data = pcall(function()
++            local body = httpGet("https://games.roblox.com/v1/games/" .. game.PlaceId .. "/servers/Public?sortOrder=Asc&limit=100")
++            return HttpService:JSONDecode(body)
++        end)
++        if ok and data and data.data then
++            for _, s in ipairs(data.data) do
++                if s.playing < s.maxPlayers and s.id ~= game.JobId then
++                    pcall(function() TeleportService:TeleportToPlaceInstance(game.PlaceId, s.id) end)
++                    return
++                end
++            end
++        end
++        notify("跳服失败", "未找到可用服务器")
++    end)
++end
++
++local function sendWebhook(msg)
++    local url = Settings.misc.webhook
++    if not url or url == "" then return end
++    task.spawn(function()
++        local body = HttpService:JSONEncode({ content = msg, username = "通缉 Ninja 助手" })
++        local okS, sr = pcall(function() return syn.request end)
++        if okS and sr then
++            pcall(function() sr({ Url = url, Method = "POST", Headers = { ["Content-Type"] = "application/json" }, Body = body }) end)
++        end
++        local okR, rq = pcall(function() return request end)
++        if okR and rq then
++            pcall(function() rq({ Url = url, Method = "POST", Headers = { ["Content-Type"] = "application/json" }, Body = body }) end)
++        end
++    end)
++end
++
++-- ============================ 反检测 ============================
++local BAD_KW = { "kick", "ban", "anticheat", "anti_cheat", "detect", "check", "report", "flag", "verify", "watch", "log", "scan", "suspect", "suspicious", "cheat", "inject", "exploit" }
++
++local function disableAntiCheatRemotes()
++    for _, container in ipairs({ game:GetService("ReplicatedStorage"), game:GetService("ReplicatedFirst"), Player }) do
++        pcall(function()
++            for _, v in ipairs(container:GetDescendants()) do
++                if v:IsA("RemoteEvent") or v:IsA("RemoteFunction") or v:IsA("BindableEvent") or v:IsA("BindableFunction") then
++                    local n = string.lower(v.Name)
++                    for _, kw in ipairs(BAD_KW) do
++                        if string.find(n, kw, 1, true) then
++                            pcall(function()
++                                for _, c in ipairs(getconnections(v.OnClientEvent)) do c:Disable() end
++                            end)
++                            pcall(function()
++                                for _, c in ipairs(getconnections(v.OnClientInvoke)) do c:Disable() end
++                            end)
++                            break
++                        end
++                    end
++                end
++            end
++        end)
++    end
++end
++
++local function antiDetect()
++    pcall(function() game:GetService("LogService"):ClearOutput() end)
++    pcall(function()
++        local mt = getrawmetatable(game)
++        setreadonly(mt, true)
++    end)
++    pcall(function()
++        for _, v in ipairs(Player:GetChildren()) do
++            if v:IsA("BoolValue") or v:IsA("IntValue") or v:IsA("StringValue") then
++                local n = string.lower(v.Name)
++                if string.find(n, "detect", 1, true) or string.find(n, "flag", 1, true) or string.find(n, "suspect", 1, true) or string.find(n, "cheat", 1, true) then
++                    local old = v.Value
++                    v.Changed:Connect(function()
++                        if v.Value ~= old then v.Value = old end
++                    end)
++                end
++            end
++        end
++    end)
++end
++
++-- ============================ 水印 / 卸载 / 主循环 ============================
++local function buildWatermark()
++    wmLabel = Create("TextLabel", {
++        Parent = gui,
++        AnchorPoint = Vector2.new(1, 0),
++        Position = UDim2.new(1, -8, 0, 8),
++        Size = UDim2.fromOffset(0, 0),
++        AutomaticSize = Enum.AutomaticSize.XY,
++        BackgroundColor3 = Color3.fromRGB(15, 16, 24),
++        BackgroundTransparency = 0.25,
++        TextColor3 = Color3.fromRGB(235, 238, 250),
++        Font = Enum.Font.GothamBold,
++        TextSize = 12,
++        Text = "通缉 · Ninja 助手",
++    })
++    corner(wmLabel, 6)
++    Create("UIPadding", { Parent = wmLabel, PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8), PaddingTop = UDim.new(0, 3), PaddingBottom = UDim.new(0, 3) })
++end
++
++local function unload()
++    unloaded = true
++    saveCfg()
++    for _, c in ipairs(CONNS) do pcall(function() c:Disconnect() end) end
++    for _, o in pairs(espObjs) do
++        for _, d in pairs(o) do
++            if d then pcall(function() d:Remove() end) end
++        end
++    end
++    espObjs = {}
++    if fovCircle then pcall(function() fovCircle:Remove() end) end
++    for _, p in ipairs(Players:GetPlayers()) do
++        pcall(function()
++            local hl = p.Character and p.Character:FindFirstChild("WN_Highlight")
++            if hl then hl:Destroy() end
++        end)
++    end
++    for part, can in pairs(noCache) do pcall(function() part.CanCollide = can end) end
++    noCache = {}
++    setFullbright(false)
++    pcall(function() Camera.FieldOfView = 70 end)
++    pcall(function()
++        local hum = Player.Character and Player.Character:FindFirstChildOfClass("Humanoid") or nil
++        if hum then hum.PlatformStand = false end
++    end)
++    if oldNamecall then
++        pcall(function()
++            local mt = getrawmetatable(game)
++            setreadonly(mt, false)
++            mt.__namecall = oldNamecall
++            setreadonly(mt, true)
++        end)
++    end
++    pcall(function() gui:Destroy() end)
++    getgenv().WN_LOADED = nil
++    notify("已卸载", "脚本已完全移除")
++end
++
++local function startLoops()
++    fovCircle = newDraw("Circle")
++    if fovCircle then
++        pcall(function()
++            fovCircle.Thickness = 1.4
++            fovCircle.NumSides = 80
++            fovCircle.Filled = false
++        end)
++    end
++
++    conn(RunService.Heartbeat:Connect(function(dt)
++        local char = Player.Character
++        local root = char and char:FindFirstChild("HumanoidRootPart") or nil
++        local hum = char and char:FindFirstChildOfClass("Humanoid") or nil
++
++        if S.aim.enabled then
++            if not S.aim.silent then
++                local target = findTarget(S.aim.fov, false)
++                if target then
++                    local camPos = Camera.CFrame.Position
++                    local tp = target.Position + (target.Velocity or Vector3.new()) * S.aim.pred
++                    local cf = CFrame.lookAt(camPos, tp)
++                    if S.aim.smooth >= 1 then Camera.CFrame = cf else Camera.CFrame = Camera.CFrame:Lerp(cf, S.aim.smooth) end
++                    if S.aim.autoshoot and os.clock() - lastShotT > 0.3 then
++                        lastShotT = os.clock()
++                        activateTool()
++                    end
++                end
++            end
++            if fovCircle then
++                pcall(function()
++                    fovCircle.Visible = true
++                    fovCircle.Radius = S.aim.fov
++                    fovCircle.Position = Camera.ViewportSize / 2
++                    fovCircle.Color = S.esp.color
++                end)
++            end
++        elseif fovCircle then
++            pcall(function() fovCircle.Visible = false end)
++        end
++
++        if S.aim.trigger then triggerStep() end
++
++        if S.move.fly and root and hum then
++            flyStep(dt, root, hum)
++            wasFlying = true
++        elseif wasFlying then
++            wasFlying = false
++            if hum then pcall(function() hum.PlatformStand = false end) end
++        end
++        if S.move.speed and hum then pcall(function() hum.WalkSpeed = S.move.speedval end) end
++        if S.move.jump and hum then pcall(function() hum.JumpPower = S.move.jumpval end) end
++        if S.move.infjump and hum and UIS:IsKeyDown(Enum.KeyCode.Space) and os.clock() - lastJumpT > 0.22 then
++            pcall(function() hum:ChangeState(Enum.HumanoidStateType.Jumping) end)
++            lastJumpT = os.clock()
++        end
++        if S.move.bhop and hum and os.clock() - lastBHopT > 0.12 and hum.FloorMaterial ~= Enum.Material.Air and hum.MoveDirection.Magnitude > 0 then
++            pcall(function() hum:ChangeState(Enum.HumanoidStateType.Jumping) end)
++            lastBHopT = os.clock()
++        end
++        if S.combat.god and hum then
++            pcall(function() hum.MaxHealth = 9e9 hum.Health = 9e9 end)
++        end
++        if S.world.fullbright then fullbrightApply() end
++        if S.world.zoom then pcall(function() Camera.FieldOfView = S.world.fov end) end
++    end))
++
++    conn(RunService.Stepped:Connect(function()
++        if not S.move.noclip then
++            if next(noCache) then
++                for part, can in pairs(noCache) do pcall(function() part.CanCollide = can end) end
++                noCache = {}
++            end
++            return
++        end
++        local char = Player.Character
++        if not char then return end
++        for _, part in ipairs(char:GetDescendants()) do
++            if part:IsA("BasePart") then
++                if noCache[part] == nil then noCache[part] = part.CanCollide end
++                pcall(function() part.CanCollide = false end)
++            end
++        end
++    end))
++
++    conn(RunService.RenderStepped:Connect(function()
++        if S.esp.enabled then espStep() else hideAllEsp() end
++    end))
++
++    conn(RunService.Heartbeat:Connect(function() frames = frames + 1 end))
++
++    task.spawn(function()
++        while not unloaded do
++            task.wait(3)
++            for _, p in ipairs(Players:GetPlayers()) do
++                if p ~= Player then
++                    local char = p.Character
++                    if char then
++                        local hl = char:FindFirstChild("WN_Highlight")
++                        local want = S.esp.enabled and (S.esp.chams or S.esp.xray)
++                        local teamSkip = S.esp.team and Player.Team ~= nil and p.Team == Player.Team
++                        if want and not teamSkip then
++                            if not hl then
++                                pcall(function()
++                                    hl = Instance.new("Highlight")
++                                    hl.Name = "WN_Highlight"
++                                    hl.Parent = char
++                                end)
++                            end
++                            if hl then
++                                pcall(function()
++                                    hl.FillColor = S.esp.color
++                                    hl.OutlineColor = S.esp.color
++                                    hl.FillTransparency = S.esp.xray and 0.75 or 1
++                                    hl.OutlineTransparency = 0
++                                    hl.DepthMode = S.esp.xray and Enum.HighlightDepthMode.AlwaysOnTop or Enum.HighlightDepthMode.Occluded
++                                end)
++                            end
++                        elseif hl then
++                            pcall(function() hl:Destroy() end)
++                        end
++                    end
++                end
++            end
++        end
++    end)
++
++    task.spawn(function()
++        while not unloaded do
++            task.wait(0.05)
++            if S.combat.aura then
++                local char = Player.Character
++                local myRoot = char and char:FindFirstChild("HumanoidRootPart") or nil
++                if myRoot then
++                    local target = nil
++                    local bestD = S.combat.aurarange
++                    for _, p in ipairs(Players:GetPlayers()) do
++                        if p ~= Player and p.Character then
++                            local r = p.Character:FindFirstChild("HumanoidRootPart")
++                            local hum = p.Character:FindFirstChildOfClass("Humanoid")
++                            if r and hum and hum.Health > 0 then
++                                local d = (r.Position - myRoot.Position).Magnitude
++                                if d <= bestD then
++                                    bestD = d
++                                    target = r
++                                end
++                            end
++                        end
++                    end
++                    if target then
++                        tpToCF(target.CFrame * CFrame.new(0, 0, 2))
++                        local tool = char:FindFirstChildOfClass("Tool")
++                        if tool then pcall(function() tool:Activate() end) end
++                    end
++                end
++            end
++        end
++    end)
++
++    task.spawn(function()
++        while not unloaded do
++            task.wait(0.02)
++            if S.combat.bring then
++                local myRoot = Player.Character and Player.Character:FindFirstChild("HumanoidRootPart") or nil
++                if myRoot then
++                    for _, p in ipairs(Players:GetPlayers()) do
++                        if p ~= Player and p.Character then
++                            local r = p.Character:FindFirstChild("HumanoidRootPart")
++                            if r then
++                                pcall(function() r.CFrame = myRoot.CFrame * CFrame.new(0, 0, -3) end)
++                            end
++                        end
++                    end
++                end
++            end
++        end
++    end)
++
++    task.spawn(function()
++        local prompts = {}
++        local lastScan = 0
++        while not unloaded do
++            task.wait(0.5)
++            if S.combat.collect then
++                local root = Player.Character and Player.Character:FindFirstChild("HumanoidRootPart") or nil
++                if root then
++                    if os.clock() - lastScan > 5 then
++                        lastScan = os.clock()
++                        prompts = {}
++                        for _, v in ipairs(workspace:GetDescendants()) do
++                            if v:IsA("ProximityPrompt") and v.Enabled and v.Parent and v.Parent:IsA("BasePart") then
++                                table.insert(prompts, { pp = v, part = v.Parent })
++                            end
++                        end
++                    end
++                    for _, entry in ipairs(prompts) do
++                        local okD, d = pcall(function() return (entry.part.Position - root.Position).Magnitude end)
++                        if okD and d and d <= S.combat.collectrange then
++                            pcall(function() entry.pp:InputHoldBegin() end)
++                        end
++                    end
++                end
++            end
++        end
++    end)
++
++    task.spawn(function()
++        while not unloaded do
++            task.wait(240)
++            if S.misc.antiafk then
++                pcall(function()
++                    local vu = game:GetService("VirtualUser")
++                    vu:CaptureController()
++                    vu:ClickButton2(Vector2.new(math.random(200, 800), math.random(200, 500)))
++                end)
++                pcall(function()
++                    local hum = Player.Character and Player.Character:FindFirstChildOfClass("Humanoid") or nil
++                    if hum then hum:Move(Vector3.new(math.random(-1, 1), 0, math.random(-1, 1))) end
++                end)
++            end
++        end
++    end)
++
++    task.spawn(function()
++        while not unloaded do
++            disableAntiCheatRemotes()
++            task.wait(20)
++        end
++    end)
++
++    task.spawn(function()
++        while not unloaded do
++            task.wait(45)
++            saveCfg()
++        end
++    end)
++
++    task.spawn(function()
++        while not unloaded do
++            task.wait(1)
++            fps = frames
++            frames = 0
++            if wmLabel and wmLabel.Parent then
++                wmLabel.Visible = S.misc.watermark
++                wmLabel.Text = string.format("通缉 · Ninja | FPS: %d | 菜单: %s", fps, tostring(S.misc.bind or ""):gsub("Enum.KeyCode%.", ""))
++            end
++        end
++    end)
++end
++
++-- ============================ 界面组装 ============================
++local win = Library.CreateWindow({ title = "通缉 · Ninja 全功能" })
++gui = win.gui
++
++local aimTab = win.Tab("🎯", "自瞄")
++local aimSec = aimTab:Section("自瞄 / Aimbot")
++aimSec:Toggle({ text = "启用自瞄", flag = "aim.enabled", bind = Enum.KeyCode.Q })
++aimSec:Toggle({ text = "静默自瞄 (弹道追踪)", flag = "aim.silent" })
++aimSec:Toggle({ text = "隔墙检测 (不瞄墙后)", flag = "aim.wall" })
++aimSec:Toggle({ text = "队伍检查", flag = "aim.team" })
++aimSec:Toggle({ text = "好友检查", flag = "aim.friends" })
++aimSec:Toggle({ text = "自动开火", flag = "aim.autoshoot" })
++aimSec:Toggle({ text = "扳机机器人 (准星自动开枪)", flag = "aim.trigger" })
++aimSec:Dropdown({ text = "瞄准部位", flag = "aim.part", list = { "Head", "HumanoidRootPart", "Torso", "UpperTorso", "LowerTorso" } })
++aimSec:Slider({ text = "FOV 圈半径", flag = "aim.fov", min = 30, max = 600, default = 180, suffix = "px" })
++aimSec:Slider({ text = "平滑度", flag = "aim.smooth", min = 0.05, max = 1, default = 0.25, suffix = "" })
++aimSec:Slider({ text = "移动预判", flag = "aim.pred", min = 0, max = 2, default = 0.15, suffix = "s" })
++aimSec:Label({ text = "提示: 右键开关按钮可改快捷键, Backspace 清除" })
++
++local espTab = win.Tab("👁", "透视")
++local espSec = espTab:Section("透视 / ESP")
++espSec:Toggle({ text = "启用透视", flag = "esp.enabled" })
++espSec:Toggle({ text = "方框", flag = "esp.box" })
++espSec:Toggle({ text = "名字 + 距离", flag = "esp.name" })
++espSec:Toggle({ text = "血条", flag = "esp.health" })
++espSec:Toggle({ text = "射线", flag = "esp.tracer" })
++espSec:Toggle({ text = "高亮 (Chams)", flag = "esp.chams" })
++espSec:Toggle({ text = "隔墙透视 (X-Ray)", flag = "esp.xray" })
++espSec:Toggle({ text = "队伍检查", flag = "esp.team" })
++espSec:ColorPicker({ text = "颜色", flag = "esp.color" })
++
++local moveTab = win.Tab("🏃", "移动")
++local moveSec = moveTab:Section("移动 / Movement")
++moveSec:Toggle({ text = "飞行 (穿墙)", flag = "move.fly", bind = Enum.KeyCode.F })
++moveSec:Slider({ text = "飞行速度", flag = "move.flyspeed", min = 10, max = 300, default = 50, suffix = "" })
++moveSec:Toggle({ text = "穿墙 (Noclip)", flag = "move.noclip", bind = Enum.KeyCode.N })
++moveSec:Toggle({ text = "加速", flag = "move.speed" })
++moveSec:Slider({ text = "速度", flag = "move.speedval", min = 16, max = 200, default = 24, suffix = "" })
++moveSec:Toggle({ text = "跳得更高", flag = "move.jump" })
++moveSec:Slider({ text = "跳跃力", flag = "move.jumpval", min = 50, max = 300, default = 70, suffix = "" })
++moveSec:Toggle({ text = "无限跳 (按住空格)", flag = "move.infjump" })
++moveSec:Toggle({ text = "自动连跳 (BHop)", flag = "move.bhop" })
++
++local tpTab = win.Tab("📡", "传送")
++local tpSec = tpTab:Section("传送 / Teleport")
++tpSec:PlayerList({ onTeleport = function(p)
++    local r = getCharRoot(p.Character)
++    if r then
++        tpToCF(r.CFrame * CFrame.new(0, 0, 3))
++        notify("传送", "已传送到 " .. p.Name)
++    end
++end })
++tpSec:Button({ text = "💾 保存位置", callback = function()
++    local r = getCharRoot(Player.Character)
++    if r then
++        savedCF = r.CFrame
++        notify("已保存", "使用「传送回去」返回")
++    end
++end })
++tpSec:Button({ text = "↩ 传送回去", callback = function()
++    if savedCF then tpToCF(savedCF) else notify("提示", "尚未保存位置") end
++end })
++tpSec:Button({ text = "🖱 传送到鼠标位置", callback = function()
++    tpToCF(CFrame.new(Mouse.Hit.Position + Vector3.new(0, 4, 0)))
++end })
++local xBox = tpSec:Textbox({ text = "X", default = "0" })
++local yBox = tpSec:Textbox({ text = "Y", default = "0" })
++local zBox = tpSec:Textbox({ text = "Z", default = "0" })
++tpSec:Button({ text = "🚀 传送到坐标", callback = function()
++    local x, y, z = tonumber(xBox.Text), tonumber(yBox.Text), tonumber(zBox.Text)
++    if x and y and z then tpToCF(CFrame.new(x, y, z)) else notify("提示", "坐标格式错误") end
++end })
++
++local cbTab = win.Tab("⚔️", "战斗")
++local cbSec = cbTab:Section("战斗 / Combat")
++cbSec:Toggle({ text = "近战光环 (自动追人打)", flag = "combat.aura" })
++cbSec:Slider({ text = "光环范围", flag = "combat.aurarange", min = 5, max = 60, default = 15, suffix = "" })
++cbSec:Toggle({ text = "抓人 (把所有人拉过来)", flag = "combat.bring" })
++cbSec:Toggle({ text = "假无敌 (本地)", flag = "combat.god" })
++cbSec:Toggle({ text = "自动拾取 (附近交互)", flag = "combat.collect" })
++cbSec:Slider({ text = "拾取范围", flag = "combat.collectrange", min = 5, max = 50, default = 12, suffix = "" })
++
++local wTab = win.Tab("🌍", "世界")
++local wSec = wTab:Section("世界 / World")
++wSec:Toggle({ text = "夜视 / 全亮", flag = "world.fullbright", callback = function(v) setFullbright(v) end })
++wSec:Button({ text = "🧹 移除雾 / 特效", callback = removeEffects })
++wSec:Button({ text = "⚡ 极致优化 (低画质)", callback = fpsBoost })
++wSec:Toggle({ text = "缩放镜头", flag = "world.zoom", callback = function(v) if not v then pcall(function() Camera.FieldOfView = 70 end) end end })
++wSec:Slider({ text = "视野 FOV", flag = "world.fov", min = 10, max = 120, default = 70, suffix = "" })
++wSec:Toggle({ text = "第三人称视角", flag = "world.thirdperson", callback = function(v) if v then applyThirdPerson() end end })
++
++local mTab = win.Tab("⚙️", "设置")
++local mSec = mTab:Section("杂项 / Misc")
++mSec:Toggle({ text = "防挂机", flag = "misc.antiafk" })
++mSec:Toggle({ text = "水印", flag = "misc.watermark" })
++mSec:Keybind({ text = "菜单呼出键", flag = "misc.bind" })
++mSec:Textbox({ text = "Webhook", default = Settings.misc.webhook, placeholder = "Discord Webhook URL", callback = function(txt) Settings.misc.webhook = txt end })
++mSec:Button({ text = "🧪 测试 Webhook", callback = function() sendWebhook("通缉 Ninja 脚本测试消息 ✅") end })
++mSec:Button({ text = "💾 保存配置", callback = function() saveCfg() notify("已保存", "配置已保存") end })
++mSec:Button({ text = "📂 读取配置", callback = function() loadCfg() notify("已读取", "配置已读取") end })
++mSec:Button({ text = "🔁 重进服务器", callback = rejoin })
++mSec:Button({ text = "🌐 随机跳服", callback = serverHop })
++mSec:Button({ text = "🗑 卸载脚本", callback = unload, color = Color3.fromRGB(160, 40, 60) })
++
++conn(UIS.InputBegan:Connect(function(input, gpe)
++    if gpe then return end
++    if input.UserInputType == Enum.UserInputType.Keyboard and S.misc.bind and input.KeyCode == S.misc.bind then
++        win.SetVisible(not win.GetVisible())
++    end
++end))
++
++conn(Player.CharacterAdded:Connect(function()
++    if S.world.thirdperson then applyThirdPerson() end
++end))
++
++-- ============================ 启动 ============================
++loadCfg()
++setupSilentAim()
++antiDetect()
++buildWatermark()
++startLoops()
++notify("✅ 注入成功", "通缉全功能脚本已加载 | 菜单键: " .. tostring(S.misc.bind):gsub("Enum.KeyCode%.", ""))
++if S.misc.webhook and S.misc.webhook ~= "" then
++    sendWebhook("通缉 Ninja 脚本已注入: " .. Player.Name)
++end
